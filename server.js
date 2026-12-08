@@ -1,67 +1,113 @@
+const http = require('http');
 const WebSocket = require('ws');
 
-const port = process.env.PORT || 8080;
-const wss = new WebSocket.Server({ port });
+const PORT = Number(process.env.PORT || 8080);
 
-const rooms = new Map();
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Yellow Sky Arena WebSocket Server OK');
+});
 
-function broadcastToRoom(roomName, senderId, data) {
-  const room = rooms.get(roomName);
-  if (!room) return;
-  const raw = JSON.stringify(data);
-  for (const [id, client] of room.entries()) {
-    if (id !== senderId && client.readyState === WebSocket.OPEN) {
-      client.send(raw);
-    }
-  }
+const wss = new WebSocket.Server({ server });
+
+// Зберігаємо прив'язку кожного сокета до кімнати та id гравця
+const clients = new Map(); // ws -> { room, id }
+
+function broadcastToRoom(room, payloadObj, excludeWs = null) {
+  const msgStr = JSON.stringify(payloadObj);
+  wss.clients.forEach((client) => {
+    if (client === excludeWs) return;
+    if (client.readyState !== WebSocket.OPEN) return;
+    const meta = clients.get(client);
+    if (!meta || meta.room !== room) return;
+    try {
+      client.send(msgStr);
+    } catch (_) {}
+  });
 }
 
 wss.on('connection', (ws) => {
-  const clientId = Math.random().toString(36).slice(2, 9);
-  let currentRoom = null;
+  clients.set(ws, { room: 'room1', id: null });
+  ws.isAlive = true;
 
-  ws.on('message', (message) => {
-    let msg;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
+  ws.on('message', (raw) => {
+    let data = null;
     try {
-      msg = JSON.parse(message.toString());
-    } catch {
+      const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+      data = JSON.parse(text);
+    } catch (_) {
       return;
     }
 
-    if (msg.type === 'join') {
-      const nextRoom = String(msg.room || 'room1').slice(0, 32);
+    if (!data || typeof data !== 'object') return;
 
-      if (currentRoom && rooms.has(currentRoom)) {
-        rooms.get(currentRoom).delete(clientId);
-        broadcastToRoom(currentRoom, clientId, { type: 'player_left', id: clientId });
-      }
+    const room =
+      typeof data.room === 'string' && data.room.trim()
+        ? data.room.trim().slice(0, 40)
+        : 'room1';
+    const from =
+      typeof data.from === 'string' && data.from.trim()
+        ? data.from.trim().slice(0, 64)
+        : null;
 
-      currentRoom = nextRoom;
-      if (!rooms.has(currentRoom)) {
-        rooms.set(currentRoom, new Map());
-      }
-      rooms.get(currentRoom).set(clientId, ws);
-      return;
-    }
+    if (!from) return;
 
-    if (!currentRoom) return;
+    clients.set(ws, { room, id: from });
 
-    broadcastToRoom(currentRoom, clientId, {
-      ...msg,
-      id: clientId,
-      room: currentRoom
-    });
+    const forwardPayload = { ...data, room, from };
+    broadcastToRoom(room, forwardPayload, ws);
   });
 
   ws.on('close', () => {
-    if (currentRoom && rooms.has(currentRoom)) {
-      rooms.get(currentRoom).delete(clientId);
-      broadcastToRoom(currentRoom, clientId, { type: 'player_left', id: clientId });
-      if (rooms.get(currentRoom).size === 0) {
-        rooms.delete(currentRoom);
-      }
+    const meta = clients.get(ws);
+    clients.delete(ws);
+    if (meta && meta.id) {
+      broadcastToRoom(
+        meta.room,
+        { type: 'leave', from: meta.id, room: meta.room },
+        ws
+      );
     }
+  });
+
+  ws.on('error', () => {
+    try {
+      ws.terminate();
+    } catch (_) {}
   });
 });
 
-console.log('WebSocket server running on port', port);
+// Ping/pong кожні 25 сек, щоб прибирати мертві з'єднання без падіння сервера
+const pingInterval = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) {
+      try {
+        return ws.terminate();
+      } catch (_) {}
+    }
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch (_) {}
+  });
+}, 25000);
+
+wss.on('close', () => {
+  clearInterval(pingInterval);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('uncaughtException:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('unhandledRejection:', reason);
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server listening on port ${PORT}`);
+});
